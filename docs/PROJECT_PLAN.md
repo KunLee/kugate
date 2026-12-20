@@ -4,9 +4,9 @@
 
 **Purpose** — Help several applications share a third-party API allowance without overwhelming the provider or silently replaying business operations. Deliver a small Go binary that developers can run locally and operators can observe.
 
-**Current position** — Lab 01 is a standalone starter. The roadmap describes proposed behaviour. Verify the checked-out branch before marking anything complete.
+**Current position** — The Lab 01 starter is extracted and its baseline recorded. Lab 00, a mock provider, comes first. The roadmap describes proposed behaviour. Verify the checked-out branch before marking anything complete.
 
-**Next action** — Run the starter, capture the burst baseline, then implement shared pacing in `pace.go`. Keep the first patch small enough to explain line by line.
+**Next action** — Build the Lab 00 mock provider in `cmd/mockprovider`. Then return to Lab 01 and implement shared pacing in `pace.go`. Keep each patch small enough to explain line by line.
 
 [Setup](#1-first-session) · [Architecture](#2-architecture-and-ownership) · [Roadmap](#3-roadmap) · [Build steps](#4-implementation-backlog) · [Verification](#5-verification-and-release) · [Handover](#6-maintaining-this-plan)
 
@@ -28,6 +28,20 @@
 | `main_test.go` | HTTP forwarding test and concurrent dispatch experiment |
 | `README.md` | Quick start for the lab |
 
+### Go for .NET developers
+
+| .NET ecosystem | Go equivalent |
+| --- | --- |
+| .NET SDK | Go SDK |
+| C# Dev Kit | Go VS Code extension |
+| `dotnet build` | `go build` |
+| `dotnet run` | `go run .` |
+| `dotnet test` | `go test ./...` |
+| `.csproj` | `go.mod` (rough equivalent) |
+| NuGet | Go modules |
+| Roslyn language services | gopls |
+| .NET debugger | Delve (`dlv`) |
+
 ### Establish a baseline
 
 Run from the directory containing `go.mod`.
@@ -46,6 +60,53 @@ curl.exe "http://127.0.0.1:8080/healthz"
 ```
 
 Look for the original URI and `"via":"local"` in the first response. The second returns `ok` without contacting the echo server. Stop the process with Ctrl+C. If port 8080 is occupied, change the local listener and both example URLs together.
+
+### Lab 00 | Mock provider
+
+KuGate needs something realistic to protect. Build a small stand-in for a third-party API as a second executable in the same module. Use the standard library only. Later labs add provider behaviours one at a time so each KuGate feature has a reproducible problem to solve. Describe behaviours generically and never name real providers or organisations in the repository.
+
+```text
+cmd/mockprovider/main.go     thin entry point: flags, wiring, ListenAndServe
+internal/mockprovider/       handlers and simulation state, reusable from tests
+```
+
+The thin entry point lets KuGate tests start the same provider with `httptest.NewServer(mockprovider.New(...))` in place of an ad-hoc echo server. The Lab 01 `main.go` stays at the root until v0.1 task 01. Run each executable separately: `go run .` for the gateway and `go run ./cmd/mockprovider` for the provider.
+
+**Lab 00 scope**
+
+1. Listen on `127.0.0.1:9090`. Accept `-addr` through the standard `flag` package.
+2. `GET /health` returns `ok`.
+3. `GET /api/orders` returns a hard-coded JSON list of synthetic orders with `Content-Type: application/json`.
+4. `GET /api/orders/{id}` returns one order or 404. Use Go 1.22 routing patterns and `r.PathValue("id")`.
+5. Log method, path and a millisecond timestamp for each request.
+6. Add table-driven handler tests with `httptest.NewRecorder`. Cover a list, a found order, a missing order, a wrong method and health.
+
+Out of scope for Lab 00: storage, authentication, rate limiting, config files, Docker and third-party packages.
+
+```powershell
+go run ./cmd/mockprovider
+# in another window
+curl.exe http://127.0.0.1:9090/health
+curl.exe http://127.0.0.1:9090/api/orders
+curl.exe http://127.0.0.1:9090/api/orders/1
+curl.exe -i http://127.0.0.1:9090/api/orders/999
+```
+
+**Lab exit** — All four calls behave as described, tests pass under `go test ./...` and `go vet ./...` is clean. Explain the difference between `package main` in `cmd/mockprovider` and the importable `internal/mockprovider` package, and why `internal` cannot be imported by other modules.
+
+**Later provider behaviours** — Add each one when the matching KuGate milestone needs it. Exclude `/health` and `/admin/*` from quotas and statistics.
+
+| Stage | Behaviour | Needed by |
+| --- | --- | --- |
+| P1 | `GET /admin/stats` with per-request arrival timestamps, and `POST /admin/reset` | v0.2 spacing evidence measured at the provider |
+| P2 | Fixed-window quota returning 429 with `Retry-After` in seconds, as an HTTP date or deliberately malformed. Keep the quota model replaceable | v0.2 and v0.3 task 10 |
+| P3 | Configurable latency through flags | v0.2 in-flight cap, v0.3 deadlines |
+| P4 | Failure injection for 500, 502, 503 and dropped connections | v0.3 tasks 09 and 12 |
+| P5 | `POST /api/orders` honouring `Idempotency-Key`, with duplicate creates counted in stats | v0.3 lost-write scenario |
+| P6 | Token expiry returning 401 | v0.6 credential refresh |
+| P7 | Temporary lockout after sustained excess requests | v0.3 pause scope, v0.4 demo |
+
+Prefer flags over a config file until the gateway's configuration format is settled.
 
 ### First coding exercise
 
@@ -109,7 +170,8 @@ Planning assumption of 5–7 hours per week for one developer. Review after the 
 
 | Target | Window | Demonstrable outcome | Go focus |
 | --- | --- | --- | --- |
-| Lab 01 | First two sessions | Ten requests visibly paced | Handlers, closures, channels, context |
+| Lab 00 | First session | Mock provider serves orders on port 9090 | Packages, `net/http`, routing patterns, JSON, table tests |
+| Lab 01 | Next one or two sessions | Ten requests visibly paced | Handlers, closures, channels, context |
 | v0.1 | Week 1 | Configured reverse proxy with a separate mock | Packages, errors, HTTP tests |
 | v0.2 | Week 2 | Two callers share a bounded scheduler | Goroutines, synchronisation, timers |
 | v0.3 | Week 3 | Throttling and failures handled predictably | Deadlines, state machines, interfaces |
@@ -123,7 +185,7 @@ Planning assumption of 5–7 hours per week for one developer. Review after the 
 
 ### v0.1 | Make the proxy reusable
 
-- [ ] **01** Separate the demo echo server from the real executable. Retain `httptest` fixtures in tests. Move the entry point to `cmd/kugate` when adding the second executable. Update the README and all run commands in the same change.
+- [ ] **01** Separate the demo echo server from the real executable and point the gateway at the Lab 00 mock provider. Retain `httptest` fixtures in tests, preferably backed by `internal/mockprovider`. Move the gateway entry point from the root to `cmd/kugate`. Update the README and all run commands in the same change.
 - [ ] **02** Add `internal/config` with typed structs, strict validation and table-driven tests. Select a maintained YAML parser and record the dependency decision. Reject unknown keys, duplicate routes, invalid durations, missing quota groups and conflicting limits at startup.
 - [ ] **03** Implement `validate` and `serve` using the standard flag package first. Map named routes to fixed upstream origins. Strip the matched prefix once and preserve escaping, method, body, query, status and end-to-end headers. Keep health checks local.
 - [ ] **04** Configure timeouts and shutdown. Stop admission, cancel queued work, drain active calls within a deadline and close idle connections. Test termination while a response is in flight.
@@ -221,26 +283,73 @@ Run `go test -race ./...` on a supported runner with cgo and a compatible C comp
 
 Keep this file at the root. Let the README describe what runs today. Link here for planned work. Track individual defects and tasks in issues. For significant choices, add a short decision record under `docs/decisions/` with context, alternatives, outcome and reversal cost.
 
-**Working agreement** — The maintainer writes the core scheduling and concurrency code during the learning phase. A coding assistant can provide failing tests, review a patch, explain a Go concept or implement a requested change. Check existing files and local instructions first. Preserve unrelated work. Mark a task complete only when its exit evidence is available.
+### Key documents
+
+| Document | Purpose |
+| --- | --- |
+| `README.md` | What KuGate does and how to use it today |
+| `PROJECT_PLAN.md` | What we are building, why and in what order |
+| `AGENTS.md` | How AI coding agents should work on this repository |
+
+### Target repository layout
+
+Introduce directories only when an implementation task needs them. Don't scaffold them up front.
+
+```text
+kugate/
+├── .github/
+│   └── workflows/
+├── cmd/
+│   ├── kugate/
+│   └── mockprovider/
+├── internal/
+│   ├── config/
+│   ├── mockprovider/
+│   ├── gateway/
+│   ├── proxy/
+│   ├── scheduler/
+│   ├── limiter/
+│   ├── resilience/
+│   └── telemetry/
+├── configs/
+├── examples/
+├── docs/
+│   ├── architecture/
+│   ├── decisions/
+│   └── learning/
+├── tests/
+├── go.mod
+├── go.sum
+├── README.md
+├── PROJECT_PLAN.md
+├── AGENTS.md
+├── CONTRIBUTING.md
+├── Dockerfile
+└── LICENSE
+```
+
+**Working agreement** — The maintainer is both the architect and the implementing engineer. During the learning phase the maintainer writes the core scheduling and concurrency code and should be able to reason about it independently. A coding assistant can explain the underlying Go mechanisms, challenge architectural decisions, provide failing tests, review a patch or implement a requested change. Check existing files and local instructions first. Preserve unrelated work. Mark a task complete only when its exit evidence is available.
 
 **Suggested first commits**
 
 1. `docs: record KuGate scope and roadmap`
 2. `test: establish local proxy and burst baseline`
-3. `feat: pace concurrent requests and honour cancellation`
+3. `feat: add mock provider with orders and health endpoints`
+4. `feat: pace concurrent requests and honour cancellation`
 
 ### Session handover
 
 Update this block after each working session. Replace assumptions with verified results.
 
-| Field | Initial entry |
+| Field | Entry (20 December 2026) |
 | --- | --- |
-| Current milestone | Lab 01 |
-| Last verified commit | Pending local baseline |
-| Completed | Standalone starter prepared |
-| Next task | Verify Go and run TestForward and TestBurst in the clone |
-| Open decisions | Licence, provider quota model, acceptable pilot latency |
-| Evidence to capture | Go version, test output, first and last dispatch times, cancellation result |
+| Current milestone | Lab 00, then Lab 01 |
+| Last verified commit | `1920375` plus uncommitted starter files |
+| Completed | Starter extracted to repo root. Go 1.27.5 windows/amd64. `go vet` clean, `gofmt` clean, TestForward and TestBurst pass. Demo returns `"via":"local"` and `ok` |
+| Baseline | All ten TestBurst arrivals at +0s. `CHECK_PACE=1` fails as expected: request 2 arrived too early at 0s |
+| Next task | Build the Lab 00 mock provider. Then implement the shared ticker in `pace.go` and add `TestCancelledWaiter` |
+| Open decisions | Licence, provider quota model, acceptable pilot latency, gateway config format |
+| Evidence to capture | Lab 00 curl output and test results. Lab 01 after timings, cancellation result, closure lifetime explanation |
 
 ### References
 

@@ -6,6 +6,8 @@
 
 **Current position** — The Lab 01 starter is extracted and its baseline recorded. Lab 00, a mock provider, comes first. The roadmap describes proposed behaviour. Verify the checked-out branch before marking anything complete.
 
+**Design** — Mechanisms, the adapter contract and open decisions live in [architecture/KuGate-Architecture-V1-Review-zh.md](architecture/KuGate-Architecture-V1-Review-zh.md). The MVP (v0.1–v0.4) implements only the subset that document marks as MVP scope. Everything else there is a reviewed proposal, not a commitment.
+
 **Next action** — Build the Lab 00 mock provider in `cmd/mockprovider`. Then return to Lab 01 and implement shared pacing in `pace.go`. Keep each patch small enough to explain line by line.
 
 [Setup](#1-first-session) · [Architecture](#2-architecture-and-ownership) · [Roadmap](#3-roadmap) · [Build steps](#4-implementation-backlog) · [Verification](#5-verification-and-release) · [Handover](#6-maintaining-this-plan)
@@ -17,7 +19,7 @@
 1. Open PowerShell in the existing clone. Run `git status --short --branch`, `git remote -v` and `go version`. Keep local edits intact.
 2. If Go is missing, install the [current stable Windows MSI](https://go.dev/dl/) for the machine architecture. Reopen VS Code and PowerShell. Run `Get-Command go` and `go version` again.
 3. Install [Go for VS Code](https://marketplace.visualstudio.com/items?itemName=golang.Go). Open a Go file and accept the language server prompt. Add the debugger when needed. The command line works independently of the editor.
-4. Place this document in the repository root. If the starter is absent, extract `kugate-lab01.zip` into a temporary folder. Review and copy the five files below into the root, merging any existing README. The archive already contains the module definition. Skip `go mod init`.
+4. Keep this document at `docs/PROJECT_PLAN.md`. If the starter is absent, extract `kugate-lab01.zip` into a temporary folder. Review and copy the five files below into the root, merging any existing README. The archive already contains the module definition. Skip `go mod init`.
 5. Confirm that `go env GOMOD` resolves to this clone's `go.mod`. The starter declares Go 1.22 as its language baseline. Use a maintained toolchain for development.
 
 | Starter file | What to inspect |
@@ -103,7 +105,7 @@ curl.exe -i http://127.0.0.1:9090/api/orders/999
 | P3 | Configurable latency through flags | v0.2 in-flight cap, v0.3 deadlines |
 | P4 | Failure injection for 500, 502, 503 and dropped connections | v0.3 tasks 09 and 12 |
 | P5 | `POST /api/orders` honouring `Idempotency-Key`, with duplicate creates counted in stats | v0.3 lost-write scenario |
-| P6 | Token expiry returning 401 | v0.6 credential refresh |
+| P6 | OAuth token endpoint and token expiry returning 401 | v0.5 credential refresh |
 | P7 | Temporary lockout after sustained excess requests | v0.3 pause scope, v0.4 demo |
 
 Prefer flags over a config file until the gateway's configuration format is settled.
@@ -154,13 +156,16 @@ flowchart TD
 
 | Component | Owns |
 | --- | --- |
-| Worker or SDK | Mapping, OAuth in the MVP, business idempotency, reconciliation and durable retry decisions |
+| Worker or SDK | Mapping, business idempotency, schedules, reconciliation and durable retry decisions. Carries its own token only until v0.5 |
 | Broker such as Azure Service Bus | Persistent backlog, scheduled delivery and dead letters |
-| KuGate | Destination selection, short waits, dispatch rate, in-flight cap, deadlines and attempt telemetry |
+| KuGate | Caller authentication, destination selection, short waits, dispatch rate, in-flight cap, deadlines, safe-read retries, outbound OAuth token acquisition, refresh and injection, audit and attempt telemetry |
+| Secret store such as Key Vault | Client secrets and refresh tokens, read by KuGate with a managed identity |
 | Optional inbound gateway | Published endpoints, webhook access and consumer policies |
 | Provider | Authoritative quota and response semantics |
 
 **Deployment boundary** — Start on loopback with a single process. An integration pilot can put a private KuGate endpoint between adapter workers and an approved sandbox API. Inbound webhooks retain their own route. Account for direct callers that bypass the gateway. Document the residual allowance before enabling a route.
+
+**What belongs in KuGate** — Put a capability in KuGate when it is generic: it needs no understanding of the payload and no durable business state. Traffic control, failure-aware scheduling, safe retries, outbound credentials, caller authentication, audit and telemetry qualify. Mapping, business idempotency, schedules, durable retries and reconciliation stay with the worker.
 
 **Scope limits** — Keep payload mapping, durable job storage, a developer portal and AI-specific policy outside the MVP. Use synthetic examples in the public repository. Keep actual organisations, credentials, logs and topology in private deployment configuration.
 
@@ -176,8 +181,8 @@ Planning assumption of 5–7 hours per week for one developer. Review after the 
 | v0.2 | Week 2 | Two callers share a bounded scheduler | Goroutines, synchronisation, timers |
 | v0.3 | Week 3 | Throttling and failures handled predictably | Deadlines, state machines, interfaces |
 | v0.4 | Week 4 | Reproducible local MVP and metrics | Benchmarks, profiling, builds |
-| v0.5 | After MVP | Multiple replicas share one budget | Atomic operations and failure handling |
-| v0.6 | As needed | Coordinated credential refresh | Concurrency and token lifetimes |
+| v0.5 | After MVP | KuGate owns outbound OAuth and caller authentication | Concurrency, token lifetimes, interfaces |
+| v0.6 | When replicas are needed | Multiple replicas share one budget | Atomic operations and failure handling |
 | v1.0 | After pilot | Operable, supported release | Compatibility, reliability and operations |
 | v1.x | Discovery | Optional AI workloads | Streaming and cancellation |
 
@@ -190,21 +195,24 @@ Planning assumption of 5–7 hours per week for one developer. Review after the 
 - [ ] **03** Implement `validate` and `serve` using the standard flag package first. Map named routes to fixed upstream origins. Strip the matched prefix once and preserve escaping, method, body, query, status and end-to-end headers. Keep health checks local.
 - [ ] **04** Configure timeouts and shutdown. Stop admission, cancel queued work, drain active calls within a deadline and close idle connections. Test termination while a response is in flight.
 
-Proposed configuration for v0.2. The starter has no YAML loader. These numbers describe a local experiment.
+Proposed configuration for v0.2. The starter has no YAML loader. These numbers describe a local experiment. Key names follow design §15.5. `path_prefix` matches by prefix. `strip_prefix` removes the matched prefix once before forwarding. `method` is optional and lets one prefix carry different policies per method.
 
 ```yaml
 listen: "127.0.0.1:8080"
-routes:
-  - prefix: /demo/
-    upstream: "http://127.0.0.1:9090"
-    quota_group: demo-account
 quota_groups:
   demo-account:
-    interval: 200ms
-    max_inflight: 3
+    min_interval: 200ms
+    max_in_flight: 3
     max_waiting: 20
     max_wait: 2s
-    total_timeout: 5s
+    fallback_cooldown: 30s
+routes:
+  - name: demo
+    path_prefix: /demo/
+    strip_prefix: true
+    upstream: "http://127.0.0.1:9090"
+    quota_group: demo-account
+    timeout: 5s
 ```
 
 **Exit** — A local mock receives `/jobs?id=7` from `/demo/jobs?id=7`. An unknown route returns 404 with zero dispatches. A bad config exits before binding the port.
@@ -239,8 +247,8 @@ quota_groups:
 
 | Stage | Implementation sequence | Evidence required |
 | --- | --- | --- |
-| v0.5 | Define shared state semantics, evaluate Redis atomic admission, implement cooldown sharing and decide outage behaviour per group | Two replicas obey a single allowance during load, restart and store interruption. Strict groups stop dispatching when coordination is lost |
-| v0.6 | Keep OAuth in workers until a shared credential use case exists. Then add a secret store interface, coordinated refresh and bounded invalidation | A burst of expired-token responses triggers one coordinated refresh per credential, with no secret leakage or unsafe replay |
+| v0.5 | Add caller authentication mapped to allowed routes. Add a secret-store interface with local and Key Vault implementations. Cache one token per credential, merge concurrent refreshes, inject `Authorization`, strip caller credentials before forwarding. On 401 refresh once and re-admit one retry. See design D15 | A burst of expired-token responses triggers one refresh per credential. Workers hold no provider secrets. Synthetic secret markers never appear in logs, metrics or upstream requests to other hosts |
+| v0.6 | Define shared state semantics, evaluate Redis atomic admission, implement cooldown sharing and decide outage behaviour per group. Share token caches or refresh leadership across replicas | Two replicas obey a single allowance during load, restart and store interruption. Strict groups stop dispatching when coordination is lost |
 | v1.0 | Complete private pilot, threat review, upgrade and rollback rehearsal, operating guide and release policy | Named operator, agreed service targets, measured load results and successful rollback |
 | v1.x | Prototype streaming cancellation, token accounting and model budgets independently | A cancelled stream releases capacity. Estimated and billed usage are reconciled |
 
@@ -281,52 +289,66 @@ Run `go test -race ./...` on a supported runner with cgo and a compatible C comp
 
 ## 6. Maintaining this plan
 
-Keep this file at the root. Let the README describe what runs today. Link here for planned work. Track individual defects and tasks in issues. For significant choices, add a short decision record under `docs/decisions/` with context, alternatives, outcome and reversal cost.
+Keep this file at `docs/PROJECT_PLAN.md`. Let the README describe what runs today. Link here for planned work. Track individual defects and tasks in issues. For significant choices, add a short decision record under `docs/decisions/` with context, alternatives, outcome and reversal cost.
 
 ### Key documents
 
 | Document | Purpose |
 | --- | --- |
 | `README.md` | What KuGate does and how to use it today |
-| `PROJECT_PLAN.md` | What we are building, why and in what order |
+| `docs/PROJECT_PLAN.md` | What we are building, why and in what order |
+| [`docs/architecture/KuGate-Architecture-V1-Review-zh.md`](architecture/KuGate-Architecture-V1-Review-zh.md) | How it is designed: mechanisms, HTTP contract, failure handling, Go implementation guidance and open decisions D01–D15 |
 | `AGENTS.md` | How AI coding agents should work on this repository |
+
+The plan owns scope and order. The design document owns mechanisms. When they disagree, update both in the same change.
 
 ### Target repository layout
 
-Introduce directories only when an implementation task needs them. Don't scaffold them up front.
+This is the end state. Introduce a directory only when a task needs it. Don't scaffold empty packages up front. The milestone beside each entry is when it first becomes necessary.
 
 ```text
 kugate/
-├── .github/
-│   └── workflows/
+├── .github/workflows/        CI (v0.4)
+├── .vscode/launch.json       run and debug configurations
 ├── cmd/
-│   ├── kugate/
-│   └── mockprovider/
+│   ├── kugate/               gateway entry point (v0.1)
+│   └── mockprovider/         mock provider entry point (Lab 00)
 ├── internal/
-│   ├── config/
-│   ├── mockprovider/
-│   ├── gateway/
-│   ├── proxy/
-│   ├── scheduler/
-│   ├── limiter/
-│   ├── resilience/
-│   └── telemetry/
-├── configs/
-├── examples/
+│   ├── config/               strict load and validation (v0.1)
+│   ├── gateway/              http.Handler, ReverseProxy, route table (v0.1)
+│   ├── transport/            RoundTripper wrapper: admission, attempt loop, body release (v0.2)
+│   ├── scheduler/            per-group pacing, queue, in-flight cap, cooldown, breaker state (v0.2)
+│   ├── policy/               pure functions: error classes, backoff, Retry-After, deadlines (v0.3)
+│   ├── telemetry/            slog, metrics, OpenTelemetry, audit (v0.4)
+│   ├── auth/                 caller authentication (v0.5)
+│   ├── credentials/          OAuth token cache, merged refresh, injection (v0.5)
+│   ├── secrets/              secret-store interface, local and Key Vault (v0.5)
+│   └── mockprovider/         simulated third-party API (Lab 00)
+├── configs/                  sample configuration, synthetic values only
 ├── docs/
-│   ├── architecture/
+│   ├── PROJECT_PLAN.md
+│   ├── architecture/         design documents
+│   │   └── KuGate-Architecture-V1-Review-zh.md
 │   ├── decisions/
 │   └── learning/
-├── tests/
+├── tests/e2e/                whole-system demo tests (v0.4)
 ├── go.mod
 ├── go.sum
 ├── README.md
-├── PROJECT_PLAN.md
 ├── AGENTS.md
 ├── CONTRIBUTING.md
-├── Dockerfile
+├── Dockerfile                (v0.4)
 └── LICENSE
 ```
+
+**Layout rules**
+
+- One folder is one package. Name packages for what they do. Avoid `utils`, `common`, `models` and `pkg/`.
+- Keep `cmd/*/main.go` thin: flags, configuration, wiring and start-up. Behaviour lives in `internal/`.
+- Unit tests sit beside the code as `*_test.go`, with fixtures in `testdata/`. Only whole-system tests go under `tests/e2e/`.
+- Dependencies point one way, as in design §15.1: `cmd/kugate` → `gateway` → `transport` → `scheduler` → `policy`. `transport` → `credentials` → `secrets`, and `gateway` → `auth`. `cmd` loads `config`, wires `telemetry` and passes plain values down, so other packages don't import `config`.
+- Keep the route table inside `gateway` until it grows. Retry loops live in `transport`, retry decisions in `policy`, and breaker state in `scheduler`, so there are no separate `retry` or `breaker` packages.
+- Merge before splitting. A separate package for a limiter, proxy or resilience helper waits until a second implementation or a size problem justifies it.
 
 **Working agreement** — The maintainer is both the architect and the implementing engineer. During the learning phase the maintainer writes the core scheduling and concurrency code and should be able to reason about it independently. A coding assistant can explain the underlying Go mechanisms, challenge architectural decisions, provide failing tests, review a patch or implement a requested change. Check existing files and local instructions first. Preserve unrelated work. Mark a task complete only when its exit evidence is available.
 
